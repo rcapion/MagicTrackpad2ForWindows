@@ -452,6 +452,83 @@ AmtPtpMt2ContactBox(
 	*Width = (USHORT)(w ? w : 1);        // never zero while touching (spec)
 	*Height = (USHORT)(h ? h : 1);
 }
+
+// TipSwitch of a Magic Trackpad 2 finger, from its State.
+// 0x1 = Transition between states
+// 0x2 = Floating finger
+// 0x4 = Contact/Valid
+// I've gotten 0x6 if I press on the trackpad and then keep my finger close
+// Note: These values come from my MBP9,2. These also are valid on my MT2
+static BOOLEAN
+AmtPtpMt2IsTouching(
+	_In_ UCHAR State,
+	_In_ BOOLEAN IgnoreNearFingers
+)
+{
+	return (IgnoreNearFingers == FALSE ? (State & 0x4) != 0 : (State >= 3 && State <= 5)) ? TRUE : FALSE;
+}
+
+// Two-finger right-button drag (TwoFingerRightDrag setting, off by default).
+//
+// Windows decides by itself that a press of the digitizer button (Button 1) with two
+// contacts is a right click. What it does when the two fingers then move is up to its
+// gesture engine and is not documented, so a right-button drag as on macOS cannot be
+// relied on. With the setting on,
+// the driver takes over that one gesture: a press that starts with exactly two fingers on
+// the pad is reported as Button 3 (the PTP "external secondary button") for as long as the
+// pad stays pressed, and only one of the fingers is reported as touching, so Windows moves
+// the pointer with the right button held instead of scrolling.
+//
+// The other fingers are reported with TipSwitch clear, as hovering fingers already are, and
+// stay hidden until they lift, also after the button is released: a finger that reappears
+// and lifts right away could be taken for a tap.
+//
+// Returns the slots to hide in this frame. Call once per frame, before the contacts are
+// translated; ButtonPressed is the digitizer button after ButtonDisabled is applied.
+static USHORT
+AmtPtpMt2UpdateRightDrag(
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_reads_(FingerCount) const struct TRACKPAD_FINGER_TYPE5* Fingers,
+	_In_ SIZE_T FingerCount,
+	_In_ BOOLEAN ButtonPressed,
+	_In_ BOOLEAN IgnoreNearFingers,
+	_In_ BOOLEAN PalmRejection
+)
+{
+	USHORT touchingSlots = 0;
+	UCHAR touchingCount = 0;
+	UCHAR firstSlot = 0;
+	SIZE_T k;
+
+	for (k = 0; k < FingerCount; k++) {
+		if (AmtPtpMt2IsTouching((UCHAR)Fingers[k].State, IgnoreNearFingers) &&
+			(!PalmRejection || Fingers[k].Finger != 6)) {
+			if (touchingCount == 0) firstSlot = (UCHAR)Fingers[k].Id;
+			touchingSlots |= (USHORT)(1u << Fingers[k].Id);
+			touchingCount++;
+		}
+	}
+
+	// A hidden finger is shown again only as a new contact, after it has lifted.
+	DeviceContext->RightDragHiddenSlots &= touchingSlots;
+
+	if (!ButtonPressed) {
+		DeviceContext->RightDragActive = FALSE;
+	}
+	else if (!DeviceContext->PrevIsButtonClicked && touchingCount == 2) {
+		// Decided on the press edge only, as Windows does for its own right click: a
+		// finger that lands while the pad is already pressed keeps the left-button drag.
+		DeviceContext->RightDragActive = TRUE;
+		DeviceContext->RightDragSlot = firstSlot;
+	}
+
+	if (DeviceContext->RightDragActive) {
+		DeviceContext->RightDragHiddenSlots |= touchingSlots & (USHORT)~(1u << DeviceContext->RightDragSlot);
+	}
+
+	return DeviceContext->RightDragHiddenSlots;
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpServiceTouchInputInterruptType5(
@@ -487,6 +564,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	UINT timestamp;
 	INT x, y = 0;
 	size_t raw_n, i = 0;
+	USHORT hiddenSlots = 0;
 
 	Status = WdfIoQueueRetrieveNextRequest(
 		DeviceContext->InputQueue,
@@ -535,6 +613,7 @@ AmtPtpServiceTouchInputInterruptType5(
 		DeviceContext->IgnoreNearFingers = ReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
 		DeviceContext->PalmRejection = ReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
 		DeviceContext->InvertMovement = ReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+		DeviceContext->TwoFingerRightDrag = ReadSettingValue(L"TwoFingerRightDrag", 0) ? TRUE : FALSE;
 	}
 
 	if (DeviceContext->ButtonDisabled)
@@ -572,6 +651,11 @@ AmtPtpServiceTouchInputInterruptType5(
 		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
 		PtpReport.ContactCount = (UCHAR)raw_n;
 
+		if (DeviceContext->TwoFingerRightDrag) {
+			hiddenSlots = AmtPtpMt2UpdateRightDrag(DeviceContext, mt_report->Fingers, raw_n,
+				PtpReport.IsButtonClicked ? TRUE : FALSE, DeviceContext->IgnoreNearFingers ? TRUE : FALSE, DeviceContext->PalmRejection ? TRUE : FALSE);
+		}
+
 #ifdef INPUT_CONTENT_TRACE
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
@@ -602,12 +686,8 @@ AmtPtpServiceTouchInputInterruptType5(
 			}
 
 			PtpReport.Contacts[i].ContactID = f->Id;
-			// 0x1 = Transition between states
-			// 0x2 = Floating finger
-			// 0x4 = Contact/Valid
-			// I've gotten 0x6 if I press on the trackpad and then keep my finger close
-			// Note: These values come from my MBP9,2. These also are valid on my MT2
-			PtpReport.Contacts[i].TipSwitch = DeviceContext->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5);
+			PtpReport.Contacts[i].TipSwitch = AmtPtpMt2IsTouching((UCHAR)f->State, DeviceContext->IgnoreNearFingers ? TRUE : FALSE) &&
+				(hiddenSlots & (USHORT)(1u << f->Id)) == 0;
 
 			// The Microsoft spec says reject any input larger than 25mm. This is not ideal
 			// for Magic Trackpad 2 - so we raised the threshold a bit higher.
@@ -626,7 +706,8 @@ AmtPtpServiceTouchInputInterruptType5(
 			if (
 				DeviceContext->PrevPtpReportAux1.Id != UINT32_SET_MSB(f->Id) &&
 				DeviceContext->PrevPtpReportAux2.Id != UINT32_SET_MSB(f->Id) &&
-				(DeviceContext->IgnoreButtonFinger == FALSE ? TRUE : (!DeviceContext->PrevIsButtonClicked || !PtpReport.IsButtonClicked)) &&
+				// A right-button drag moves the pointer with a finger that is also clicking
+				((DeviceContext->IgnoreButtonFinger == FALSE || DeviceContext->RightDragActive) ? TRUE : (!DeviceContext->PrevIsButtonClicked || !PtpReport.IsButtonClicked)) &&
 				(DeviceContext->StopPressure == 0xffffffff ? TRUE : f->Pressure > DeviceContext->StopPressure) &&
 				(DeviceContext->StopSize == 0xffffffff ? TRUE : f->Size > DeviceContext->StopSize)
 			)
@@ -715,6 +796,14 @@ AmtPtpServiceTouchInputInterruptType5(
 	}
 
 	DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+
+	// The gesture is tracked from the contacts, so it ends when the button is released or
+	// Windows turns surface reporting off. PrevIsButtonClicked keeps the state of the
+	// physical button; only the report changes.
+	if (!PtpReport.IsButtonClicked || !DeviceContext->IsSurfaceReportOn)
+		DeviceContext->RightDragActive = FALSE;
+	if (DeviceContext->RightDragActive)
+		PtpReport.IsButtonClicked = PTP_BUTTON_EXTERNAL_SECONDARY;
 
 	// Write output
 	Status = WdfMemoryCopyFromBuffer(

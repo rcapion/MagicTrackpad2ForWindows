@@ -160,11 +160,14 @@
 		REPORT_SIZE, 0x10, \
 		INPUT, 0x02, /* Input: (Data, Var, Abs) */ \
 		USAGE_PAGE, 0x09, /* Usage Page: Button */ \
-		USAGE, 0x01, /* Button 1 */ \
+		USAGE, 0x01, /* Button 1: the button under the digitizer */ \
+		USAGE, 0x02, /* Button 2: external primary button (declared, never set) */ \
+		USAGE, 0x03, /* Button 3: external secondary button (TwoFingerRightDrag) */ \
 		LOGICAL_MAXIMUM, 0x01, \
 		REPORT_SIZE, 0x01, \
+		REPORT_COUNT, 0x03, \
 		INPUT, 0x02, /* Input: (Data, Var, Abs) */ \
-		REPORT_COUNT, 0x07, \
+		REPORT_COUNT, 0x05, \
 		INPUT, 0x03, /* Input: (Const, Var, Abs) */ \
 		USAGE_PAGE, 0x0d, /* Usage Page: Digitizer */ \
 		REPORT_ID, REPORTID_DEVICE_CAPS, \

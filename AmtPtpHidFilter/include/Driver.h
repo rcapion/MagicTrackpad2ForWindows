@@ -35,6 +35,7 @@ typedef struct _DRIVER_CONTEXT {
 	BOOLEAN IgnoreNearFingers;
 	BOOLEAN PalmRejection;
 	BOOLEAN InvertMovement;
+	BOOLEAN TwoFingerRightDrag;
 	ULONG FeedbackClick;
 	ULONG FeedbackRelease;
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;

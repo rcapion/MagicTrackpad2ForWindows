@@ -51,6 +51,7 @@ echo   InvertMovement        Invert up/down and left/right (upside-down pad)
 echo   AllowNonAdminAccess   Let non-admin apps open the haptic pipe/device
 echo   ButtonDisabled        Disable the physical click button
 echo   IgnoreButtonFinger    Ignore the finger that is clicking
+echo   TwoFingerRightDrag    Hold a two-finger click and move to drag with the right button
 echo   IgnoreNearFingers     Ignore fingers hovering just above the pad
 echo   PalmRejection         Reject palm touches
 echo.

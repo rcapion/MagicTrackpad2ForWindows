@@ -94,6 +94,11 @@ typedef struct _DEVICE_CONTEXT
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
+
+	// Two-finger right-button drag, see AmtPtpMt2UpdateRightDrag
+	BOOLEAN         RightDragActive;      // this press is reported as Button 3
+	UCHAR           RightDragSlot;        // the finger that moves the pointer meanwhile
+	USHORT          RightDragHiddenSlots; // slots reported with TipSwitch clear until they lift
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 

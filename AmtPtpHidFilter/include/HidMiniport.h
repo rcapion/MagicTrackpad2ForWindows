@@ -52,6 +52,10 @@ typedef struct _PTP_CONTACT {
 	UCHAR		State;
 } PTP_CONTACT, * PPTP_CONTACT;
 
+// Bits of IsButtonClicked in the Magic Trackpad 2 report. Layout must match the Button
+// usages in the report descriptor (Button 1..3, one bit each, then 5 bits of padding).
+#define PTP_BUTTON_EXTERNAL_SECONDARY 0x04 // Button 3: external secondary (right) button
+
 // PTP single scan frame Input Report
 typedef struct _PTP_REPORT {
 	UCHAR       ReportID;
