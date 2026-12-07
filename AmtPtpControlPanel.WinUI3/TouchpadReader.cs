@@ -244,7 +244,10 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     SurfaceWidthMm = device.SurfaceWidthMm,
                     SurfaceHeightMm = device.SurfaceHeightMm,
-                    ButtonDown = HasUsage(device, PageButton, 0, 1, report, length),
+                    // Button 1 is the pad's own button; the driver reports Button 3 instead
+                    // while a two-finger right-button drag is held (TwoFingerRightDrag).
+                    ButtonDown = HasUsage(device, PageButton, 0, 1, report, length)
+                        || HasUsage(device, PageButton, 0, 3, report, length),
                 };
                 _pendingContacts = (int)contactCount;
             }

@@ -468,6 +468,10 @@ AmtPtpMt2IsTouching(
 	return (IgnoreNearFingers == FALSE ? (State & 0x4) != 0 : (State >= 3 && State <= 5)) ? TRUE : FALSE;
 }
 
+// Frames a finger hidden by a right-button drag stays hidden after the button is released.
+// The pad reports roughly every 11 ms while touched, so this is about a quarter of a second.
+#define AMT_RIGHT_DRAG_UNHIDE_FRAMES 24
+
 // Two-finger right-button drag (TwoFingerRightDrag setting, off by default).
 //
 // Windows decides by itself that a press of the digitizer button (Button 1) with two
@@ -479,12 +483,15 @@ AmtPtpMt2IsTouching(
 // pad stays pressed, and only one of the fingers is reported as touching, so Windows moves
 // the pointer with the right button held instead of scrolling.
 //
-// The other fingers are reported with TipSwitch clear, as hovering fingers already are, and
-// stay hidden until they lift, also after the button is released: a finger that reappears
-// and lifts right away could be taken for a tap.
+// The other fingers are reported with TipSwitch clear, as hovering fingers already are. If
+// the finger that moves the pointer lifts while the pad stays pressed, another one takes
+// over. After the release the hidden fingers stay hidden until they lift or until
+// AMT_RIGHT_DRAG_UNHIDE_FRAMES frames have passed: a finger that reappears and lifts right
+// away, as when both fingers leave the pad after a right click, could be taken for a tap.
 //
 // Returns the slots to hide in this frame. Call once per frame, before the contacts are
-// translated; ButtonPressed is the digitizer button after ButtonDisabled is applied.
+// translated and with all the fingers of the frame; ButtonPressed is the digitizer button
+// after ButtonDisabled is applied.
 static USHORT
 AmtPtpMt2UpdateRightDrag(
 	_Inout_ PDEVICE_CONTEXT DeviceContext,
@@ -497,19 +504,21 @@ AmtPtpMt2UpdateRightDrag(
 {
 	USHORT touchingSlots = 0;
 	UCHAR touchingCount = 0;
-	UCHAR firstSlot = 0;
+	UCHAR firstTouching = 0xFF, firstVisible = 0xFF;
 	SIZE_T k;
 
 	for (k = 0; k < FingerCount; k++) {
 		if (AmtPtpMt2IsTouching((UCHAR)Fingers[k].State, IgnoreNearFingers) &&
 			(!PalmRejection || Fingers[k].Finger != 6)) {
-			if (touchingCount == 0) firstSlot = (UCHAR)Fingers[k].Id;
-			touchingSlots |= (USHORT)(1u << Fingers[k].Id);
+			USHORT slotBit = (USHORT)(1u << Fingers[k].Id);
+			if (firstTouching == 0xFF) firstTouching = (UCHAR)Fingers[k].Id;
+			if (firstVisible == 0xFF && (DeviceContext->RightDragHiddenSlots & slotBit) == 0) firstVisible = (UCHAR)Fingers[k].Id;
+			touchingSlots |= slotBit;
 			touchingCount++;
 		}
 	}
 
-	// A hidden finger is shown again only as a new contact, after it has lifted.
+	// A hidden finger that lifts comes back as a new, visible contact.
 	DeviceContext->RightDragHiddenSlots &= touchingSlots;
 
 	if (!ButtonPressed) {
@@ -519,11 +528,25 @@ AmtPtpMt2UpdateRightDrag(
 		// Decided on the press edge only, as Windows does for its own right click: a
 		// finger that lands while the pad is already pressed keeps the left-button drag.
 		DeviceContext->RightDragActive = TRUE;
-		DeviceContext->RightDragSlot = firstSlot;
+		DeviceContext->RightDragSlot = 0xFF;
 	}
 
 	if (DeviceContext->RightDragActive) {
-		DeviceContext->RightDragHiddenSlots |= touchingSlots & (USHORT)~(1u << DeviceContext->RightDragSlot);
+		// Pick the finger that moves the pointer, again if it has lifted. Prefer one that
+		// Windows already sees, so that no contact has to reappear.
+		if (DeviceContext->RightDragSlot == 0xFF || (touchingSlots & (USHORT)(1u << DeviceContext->RightDragSlot)) == 0) {
+			DeviceContext->RightDragSlot = firstVisible != 0xFF ? firstVisible : firstTouching;
+		}
+
+		DeviceContext->RightDragHiddenSlots = touchingSlots;
+		if (DeviceContext->RightDragSlot != 0xFF) {
+			DeviceContext->RightDragHiddenSlots &= (USHORT)~(1u << DeviceContext->RightDragSlot);
+		}
+		DeviceContext->RightDragUnhideFrames = AMT_RIGHT_DRAG_UNHIDE_FRAMES;
+	}
+	else if (DeviceContext->RightDragHiddenSlots != 0) {
+		if (DeviceContext->RightDragUnhideFrames > 0) DeviceContext->RightDragUnhideFrames--;
+		if (DeviceContext->RightDragUnhideFrames == 0) DeviceContext->RightDragHiddenSlots = 0;
 	}
 
 	return DeviceContext->RightDragHiddenSlots;
@@ -648,13 +671,14 @@ AmtPtpServiceTouchInputInterruptType5(
 			}
 		}
 
-		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
-		PtpReport.ContactCount = (UCHAR)raw_n;
-
+		// Before raw_n is clamped: a hidden finger past the fifth contact is still on the pad.
 		if (DeviceContext->TwoFingerRightDrag) {
 			hiddenSlots = AmtPtpMt2UpdateRightDrag(DeviceContext, mt_report->Fingers, raw_n,
 				PtpReport.IsButtonClicked ? TRUE : FALSE, DeviceContext->IgnoreNearFingers ? TRUE : FALSE, DeviceContext->PalmRejection ? TRUE : FALSE);
 		}
+
+		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
+		PtpReport.ContactCount = (UCHAR)raw_n;
 
 #ifdef INPUT_CONTENT_TRACE
 		TraceEvents(
@@ -702,11 +726,17 @@ AmtPtpServiceTouchInputInterruptType5(
 
 #define UINT32_SET_MSB(v) ((UINT32)v | ((UINT32)1 << 31))
 
+			// A right-button drag moves the pointer with a finger that is also clicking, so it
+			// overrides IgnoreButtonFinger, including a lock that finger already holds.
+			if (DeviceContext->RightDragActive && f->Id == DeviceContext->RightDragSlot) {
+				if (DeviceContext->PrevPtpReportAux1.Id == UINT32_SET_MSB(f->Id)) DeviceContext->PrevPtpReportAux1.Id = f->Id;
+				if (DeviceContext->PrevPtpReportAux2.Id == UINT32_SET_MSB(f->Id)) DeviceContext->PrevPtpReportAux2.Id = f->Id;
+			}
+
 			PPTP_REPORT_AUX prev_contact = NULL;
 			if (
 				DeviceContext->PrevPtpReportAux1.Id != UINT32_SET_MSB(f->Id) &&
 				DeviceContext->PrevPtpReportAux2.Id != UINT32_SET_MSB(f->Id) &&
-				// A right-button drag moves the pointer with a finger that is also clicking
 				((DeviceContext->IgnoreButtonFinger == FALSE || DeviceContext->RightDragActive) ? TRUE : (!DeviceContext->PrevIsButtonClicked || !PtpReport.IsButtonClicked)) &&
 				(DeviceContext->StopPressure == 0xffffffff ? TRUE : f->Pressure > DeviceContext->StopPressure) &&
 				(DeviceContext->StopSize == 0xffffffff ? TRUE : f->Size > DeviceContext->StopSize)
@@ -797,11 +827,14 @@ AmtPtpServiceTouchInputInterruptType5(
 
 	DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
 
-	// The gesture is tracked from the contacts, so it ends when the button is released or
-	// Windows turns surface reporting off. PrevIsButtonClicked keeps the state of the
-	// physical button; only the report changes.
-	if (!PtpReport.IsButtonClicked || !DeviceContext->IsSurfaceReportOn)
+	// The contacts are not seen while Windows has surface reporting off. A press that is
+	// already a right-button drag stays one until the button is released, so that the
+	// buttons do not swap under a held press, but the hidden fingers are forgotten.
+	// PrevIsButtonClicked keeps the state of the physical button; only the report changes.
+	if (!PtpReport.IsButtonClicked || !DeviceContext->TwoFingerRightDrag)
 		DeviceContext->RightDragActive = FALSE;
+	if (!DeviceContext->IsSurfaceReportOn || !DeviceContext->TwoFingerRightDrag)
+		DeviceContext->RightDragHiddenSlots = 0;
 	if (DeviceContext->RightDragActive)
 		PtpReport.IsButtonClicked = PTP_BUTTON_EXTERNAL_SECONDARY;
 

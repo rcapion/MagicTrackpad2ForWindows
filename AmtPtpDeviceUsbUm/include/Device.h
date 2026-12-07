@@ -46,8 +46,9 @@ typedef struct _DEVICE_CONTEXT
 	// Two-finger right-button drag, see AmtPtpMt2UpdateRightDrag
 	BOOL                        TwoFingerRightDrag;
 	BOOLEAN                     RightDragActive;      // this press is reported as Button 3
-	UCHAR                       RightDragSlot;        // the finger that moves the pointer meanwhile
-	USHORT                      RightDragHiddenSlots; // slots reported with TipSwitch clear until they lift
+	UCHAR                       RightDragSlot;        // the finger that moves the pointer meanwhile, 0xFF if none
+	USHORT                      RightDragHiddenSlots; // slots reported with TipSwitch clear for now
+	UCHAR                       RightDragUnhideFrames; // frames left before they are shown again after the release
 
 	//
 	// Battery-level named-pipe server

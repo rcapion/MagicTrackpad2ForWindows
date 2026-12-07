@@ -46,6 +46,7 @@ namespace AmtPtpControlPanel.WinUI3
             "IgnoreNearFingers",
             "PalmRejection",
             "InvertMovement",
+            "TwoFingerRightDrag",
             "AllowNonAdminAccess",
         };
 
