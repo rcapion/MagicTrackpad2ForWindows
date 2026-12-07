@@ -49,6 +49,9 @@ typedef struct _DEVICE_CONTEXT
 	UCHAR                       RightDragSlot;        // the finger that moves the pointer meanwhile, 0xFF if none
 	USHORT                      RightDragHiddenSlots; // slots reported with TipSwitch clear for now
 	UCHAR                       RightDragUnhideFrames; // frames left before they are shown again after the release
+	BOOLEAN                     RightDragSettled;     // it is decided which finger of the click moves the pointer
+	USHORT                      RightDragPrevTouchingSlots; // fingers on the pad in the previous frame
+	SHORT                       RightDragOriginX[16], RightDragOriginY[16]; // raw position of each slot at the click
 
 	//
 	// Battery-level named-pipe server

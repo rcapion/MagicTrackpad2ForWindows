@@ -472,6 +472,11 @@ AmtPtpMt2IsTouching(
 // The pad reports roughly every 11 ms while touched, so this is about a quarter of a second.
 #define AMT_RIGHT_DRAG_UNHIDE_FRAMES 24
 
+// Movement, in raw Apple X/Y units, that makes a finger the one a right-button drag follows.
+// The pad is about 160 mm and 7600 units wide, so this is roughly 3 mm: more than a finger
+// that only presses rolls, less than any deliberate drag.
+#define AMT_RIGHT_DRAG_MOVE_THRESHOLD 150
+
 // Two-finger right-button drag (TwoFingerRightDrag setting, off by default).
 //
 // Windows decides by itself that a press of the digitizer button (Button 1) with two
@@ -483,9 +488,17 @@ AmtPtpMt2IsTouching(
 // pad stays pressed, and only one of the fingers is reported as touching, so Windows moves
 // the pointer with the right button held instead of scrolling.
 //
-// The other fingers are reported with TipSwitch clear, as hovering fingers already are. If
-// the finger that moves the pointer lifts while the pad stays pressed, another one takes
-// over. After the release the hidden fingers stay hidden until they lift or until
+// The other fingers are reported with TipSwitch clear, as hovering fingers already are.
+//
+// The finger that is shown, and so moves the pointer, is chosen so that the pad can be held
+// down with one finger (the thumb, say) while another one drags, lifts and continues, as
+// with a left-button drag:
+// - of the two fingers of the click, the one that moves first (by more than
+//   AMT_RIGHT_DRAG_MOVE_THRESHOLD) is shown; if they move together it is just one of them,
+// - a finger that lands while the pad is pressed takes over,
+// - if the shown finger lifts while the pad stays pressed, another one takes over.
+//
+// After the release the hidden fingers stay hidden until they lift or until
 // AMT_RIGHT_DRAG_UNHIDE_FRAMES frames have passed: a finger that reappears and lifts right
 // away, as when both fingers leave the pad after a right click, could be taken for a tap.
 //
@@ -502,21 +515,31 @@ AmtPtpMt2UpdateRightDrag(
 	_In_ BOOLEAN PalmRejection
 )
 {
-	USHORT touchingSlots = 0;
+	USHORT touchingSlots = 0, newSlots;
 	UCHAR touchingCount = 0;
-	UCHAR firstTouching = 0xFF, firstVisible = 0xFF;
+	UCHAR firstTouching = 0xFF, firstVisible = 0xFF, firstNew = 0xFF;
+	SHORT curX[16] = { 0 }, curY[16] = { 0 };
+	UCHAR slot;
 	SIZE_T k;
 
 	for (k = 0; k < FingerCount; k++) {
 		if (AmtPtpMt2IsTouching((UCHAR)Fingers[k].State, IgnoreNearFingers) &&
 			(!PalmRejection || Fingers[k].Finger != 6)) {
-			USHORT slotBit = (USHORT)(1u << Fingers[k].Id);
-			if (firstTouching == 0xFF) firstTouching = (UCHAR)Fingers[k].Id;
-			if (firstVisible == 0xFF && (DeviceContext->RightDragHiddenSlots & slotBit) == 0) firstVisible = (UCHAR)Fingers[k].Id;
+			USHORT slotBit;
+			slot = (UCHAR)Fingers[k].Id; // 4 bits
+			slotBit = (USHORT)(1u << slot);
+			curX[slot] = (SHORT)(Fingers[k].AbsoluteX << 3) >> 3; // sign extend, as the caller does
+			curY[slot] = (SHORT)(Fingers[k].AbsoluteY << 3) >> 3;
+			if (firstTouching == 0xFF) firstTouching = slot;
+			if (firstVisible == 0xFF && (DeviceContext->RightDragHiddenSlots & slotBit) == 0) firstVisible = slot;
+			if (firstNew == 0xFF && (DeviceContext->RightDragPrevTouchingSlots & slotBit) == 0) firstNew = slot;
 			touchingSlots |= slotBit;
 			touchingCount++;
 		}
 	}
+
+	newSlots = touchingSlots & (USHORT)~DeviceContext->RightDragPrevTouchingSlots;
+	DeviceContext->RightDragPrevTouchingSlots = touchingSlots;
 
 	// A hidden finger that lifts comes back as a new, visible contact.
 	DeviceContext->RightDragHiddenSlots &= touchingSlots;
@@ -528,14 +551,51 @@ AmtPtpMt2UpdateRightDrag(
 		// Decided on the press edge only, as Windows does for its own right click: a
 		// finger that lands while the pad is already pressed keeps the left-button drag.
 		DeviceContext->RightDragActive = TRUE;
+		DeviceContext->RightDragSettled = FALSE;
 		DeviceContext->RightDragSlot = 0xFF;
+		newSlots = 0; // the two fingers of the click are not "landing during the drag"
+		for (slot = 0; slot < 16; slot++) {
+			DeviceContext->RightDragOriginX[slot] = curX[slot];
+			DeviceContext->RightDragOriginY[slot] = curY[slot];
+		}
 	}
 
 	if (DeviceContext->RightDragActive) {
-		// Pick the finger that moves the pointer, again if it has lifted. Prefer one that
-		// Windows already sees, so that no contact has to reappear.
-		if (DeviceContext->RightDragSlot == 0xFF || (touchingSlots & (USHORT)(1u << DeviceContext->RightDragSlot)) == 0) {
+		if (newSlots != 0) {
+			// A finger that lands during the drag takes over: the pad is being held down
+			// by another finger while this one moves the pointer.
+			DeviceContext->RightDragSlot = firstNew;
+			DeviceContext->RightDragSettled = TRUE;
+		}
+		else if (DeviceContext->RightDragSlot == 0xFF || (touchingSlots & (USHORT)(1u << DeviceContext->RightDragSlot)) == 0) {
+			// Nobody is shown yet, or the shown finger has lifted. Prefer a finger that
+			// Windows already sees, so that no contact has to reappear.
 			DeviceContext->RightDragSlot = firstVisible != 0xFF ? firstVisible : firstTouching;
+		}
+
+		if (!DeviceContext->RightDragSettled) {
+			// Until one of the fingers of the click has moved, it is open which of them
+			// drags and which only holds the pad down. The first to move decides.
+			LONG best = 0;
+			UCHAR bestSlot = 0xFF;
+
+			for (slot = 0; slot < 16; slot++) {
+				if (touchingSlots & (USHORT)(1u << slot)) {
+					LONG dx = (LONG)curX[slot] - DeviceContext->RightDragOriginX[slot];
+					LONG dy = (LONG)curY[slot] - DeviceContext->RightDragOriginY[slot];
+					LONG d;
+					if (dx < 0) dx = -dx;
+					if (dy < 0) dy = -dy;
+					d = dx > dy ? dx : dy;
+					// On a tie the finger already shown stays
+					if (d > best || (d == best && slot == DeviceContext->RightDragSlot)) { best = d; bestSlot = slot; }
+				}
+			}
+
+			if (best > AMT_RIGHT_DRAG_MOVE_THRESHOLD) {
+				DeviceContext->RightDragSlot = bestSlot;
+				DeviceContext->RightDragSettled = TRUE;
+			}
 		}
 
 		DeviceContext->RightDragHiddenSlots = touchingSlots;
