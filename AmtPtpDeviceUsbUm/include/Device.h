@@ -52,6 +52,8 @@ typedef struct _DEVICE_CONTEXT
 	BOOLEAN                     RightDragSettled;     // it is decided which finger of the click moves the pointer
 	USHORT                      RightDragPrevTouchingSlots; // fingers on the pad in the previous frame
 	SHORT                       RightDragOriginX[16], RightDragOriginY[16]; // raw position of each slot at the click
+	ULONG                       RightDragPrevTimestamp; // raw millisecond timestamp of the previous frame
+	USHORT                      RightDragDownMs[16];   // how long each slot has been on the pad, saturating
 
 	//
 	// Battery-level named-pipe server

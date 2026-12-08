@@ -240,6 +240,14 @@ AmtPtpMt2IsTouching(
 // that only presses rolls, less than any deliberate drag.
 #define AMT_RIGHT_DRAG_MOVE_THRESHOLD 150
 
+// A click with two fingers on the pad is not always a two-finger click: one finger may be
+// moving the pointer while the thumb comes down only to click. That stays a left click.
+// It is told apart by when the fingers landed: for a two-finger click they land together
+// (or have both been resting on the pad), for a thumb click one finger has just landed,
+// clearly later than the other. Times in milliseconds.
+#define AMT_RIGHT_DRAG_LANDED_TOGETHER_MS 150 // landed within this of each other: together
+#define AMT_RIGHT_DRAG_JUST_LANDED_MS     500 // on the pad for less than this: just landed
+
 // Two-finger right-button drag (TwoFingerRightDrag setting, off by default).
 //
 // Windows decides by itself that a press of the digitizer button (Button 1) with two
@@ -247,7 +255,8 @@ AmtPtpMt2IsTouching(
 // gesture engine and is not documented, so a right-button drag as on macOS cannot be
 // relied on. With the setting on,
 // the driver takes over that one gesture: a press that starts with exactly two fingers on
-// the pad is reported as Button 3 (the PTP "external secondary button") for as long as the
+// the pad (see AMT_RIGHT_DRAG_LANDED_TOGETHER_MS for the exception) is reported as Button 3
+// (the PTP "external secondary button") for as long as the
 // pad stays pressed, and only one of the fingers is reported as touching, so Windows moves
 // the pointer with the right button held instead of scrolling.
 //
@@ -267,12 +276,13 @@ AmtPtpMt2IsTouching(
 //
 // Returns the slots to hide in this frame. Call once per frame, before the contacts are
 // translated and with all the fingers of the frame; ButtonPressed is the digitizer button
-// after ButtonDisabled is applied.
+// after ButtonDisabled is applied, Timestamp the millisecond timestamp of the raw report.
 static USHORT
 AmtPtpMt2UpdateRightDrag(
 	_Inout_ PDEVICE_CONTEXT DeviceContext,
 	_In_reads_(FingerCount) const TRACKPAD_FINGER_TYPE5* Fingers,
 	_In_ SIZE_T FingerCount,
+	_In_ ULONG Timestamp,
 	_In_ BOOLEAN ButtonPressed,
 	_In_ BOOLEAN IgnoreNearFingers,
 	_In_ BOOLEAN PalmRejection
@@ -284,6 +294,13 @@ AmtPtpMt2UpdateRightDrag(
 	SHORT curX[16] = { 0 }, curY[16] = { 0 };
 	UCHAR slot;
 	SIZE_T k;
+	// The raw timestamp has 21 bits. A long gap means the pad was idle; the exact length
+	// does not matter then.
+	ULONG elapsedMs = (Timestamp - DeviceContext->RightDragPrevTimestamp) & 0x1FFFFF;
+	USHORT newerMs = 0xFFFF, olderMs = 0;
+
+	if (elapsedMs > 1000) elapsedMs = 1000;
+	DeviceContext->RightDragPrevTimestamp = Timestamp;
 
 	for (k = 0; k < FingerCount; k++) {
 		if (AmtPtpMt2IsTouching((UCHAR)Fingers[k].State, IgnoreNearFingers) &&
@@ -295,7 +312,16 @@ AmtPtpMt2UpdateRightDrag(
 			curY[slot] = (SHORT)(Fingers[k].AbsoluteY << 3) >> 3;
 			if (firstTouching == 0xFF) firstTouching = slot;
 			if (firstVisible == 0xFF && (DeviceContext->RightDragHiddenSlots & slotBit) == 0) firstVisible = slot;
-			if (firstNew == 0xFF && (DeviceContext->RightDragPrevTouchingSlots & slotBit) == 0) firstNew = slot;
+			if ((DeviceContext->RightDragPrevTouchingSlots & slotBit) == 0) {
+				if (firstNew == 0xFF) firstNew = slot;
+				DeviceContext->RightDragDownMs[slot] = 0;
+			}
+			else {
+				ULONG downMs = DeviceContext->RightDragDownMs[slot] + elapsedMs;
+				DeviceContext->RightDragDownMs[slot] = (USHORT)(downMs > 60000 ? 60000 : downMs);
+			}
+			if (DeviceContext->RightDragDownMs[slot] < newerMs) newerMs = DeviceContext->RightDragDownMs[slot];
+			if (DeviceContext->RightDragDownMs[slot] > olderMs) olderMs = DeviceContext->RightDragDownMs[slot];
 			touchingSlots |= slotBit;
 			touchingCount++;
 		}
@@ -310,9 +336,12 @@ AmtPtpMt2UpdateRightDrag(
 	if (!ButtonPressed) {
 		DeviceContext->RightDragActive = FALSE;
 	}
-	else if (!DeviceContext->PrevIsButtonClicked && touchingCount == 2) {
+	else if (!DeviceContext->PrevIsButtonClicked && touchingCount == 2 &&
+		!(newerMs < AMT_RIGHT_DRAG_JUST_LANDED_MS && olderMs - newerMs > AMT_RIGHT_DRAG_LANDED_TOGETHER_MS)) {
 		// Decided on the press edge only, as Windows does for its own right click: a
 		// finger that lands while the pad is already pressed keeps the left-button drag.
+		// So does a finger that has just landed next to one already on the pad: that is
+		// the thumb clicking while another finger moves the pointer.
 		DeviceContext->RightDragActive = TRUE;
 		DeviceContext->RightDragSettled = FALSE;
 		DeviceContext->RightDragSlot = 0xFF;
@@ -470,7 +499,7 @@ PtpFilterInputParseMT2Report(
 
 	// Before raw_n is clamped: a hidden finger past the fifth contact is still on the pad.
 	if (driverContext->TwoFingerRightDrag) {
-		hiddenSlots = AmtPtpMt2UpdateRightDrag(DeviceContext, mt_report->Fingers, raw_n,
+		hiddenSlots = AmtPtpMt2UpdateRightDrag(DeviceContext, mt_report->Fingers, raw_n, timestamp,
 			ptpOutputReport.IsButtonClicked ? TRUE : FALSE, driverContext->IgnoreNearFingers, driverContext->PalmRejection);
 	}
 	else {
